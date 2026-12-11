@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import random
 import time
@@ -14,7 +15,11 @@ from ..densify_grad.contracts import RidgeModelState, RidgeRuleSpec
 from ..densify_grad.service import DensifyGradientEngine
 from ..die_combiner.service import DieShardCombiner
 from ..graphite_shield.contracts import ShieldedBilletRecord, ShieldLedgerReport
-from ..graphite_shield.service import GraphiteDieShield
+from ..graphite_shield.service import (
+    GraphiteDieShield,
+    build_admission_roster,
+    build_admission_roster_from_micro_batches,
+)
 from ..press_rescale.contracts import RescaleProfile
 from ..press_rescale.service import PressFeatureRescaler, load_default_profile
 from .contracts import (
@@ -194,3 +199,87 @@ class VoidCheckAuditor:
             billets, step, total_ms, throughput, p95_ms, peak_bytes / 1024.0,
             shielded.accepted_count, shielded.quarantined_count,
         )
+
+    def run_admission_topology_benchmark(
+        self, *, billets: int = 1200, micro_batch_size: int = 16, seed: int = 20261211,
+    ) -> dict[str, object]:
+        """Compare micro-batch vs full-batch admission roster time and peak memory.
+
+        Both topologies run the same deterministic synthetic population and the
+        same global shield adjudication; the micro path only cuts the rescale
+        iteration.  The returned digests must match and the micro path must not
+        regress peak memory or wall time beyond measurement noise.
+        """
+        observations = generate_synthetic_billets(
+            billets, seed=seed, include_faults=True,
+        )
+        rule_version = "b4c-hp-2026.1"
+        profile_version = "press-scale-v1"
+        was_tracing = tracemalloc.is_tracing()
+
+        def _measure(topology: str) -> dict[str, object]:
+            gc.collect()
+            if tracemalloc.is_tracing():
+                tracemalloc.reset_peak()
+            else:
+                tracemalloc.start()
+            t0 = time.perf_counter()
+            norm = BilletBatchNormalizer().normalize(
+                observations, expected_rule_version=rule_version
+            )
+            rescaler = PressFeatureRescaler(load_default_profile())
+            active = norm.active_records
+            if topology == "full":
+                scaled = rescaler.rescale_batch(active).records
+                roster = build_admission_roster(
+                    scaled, rule_version=rule_version, profile_version=profile_version,
+                    scope="full",
+                )
+            else:
+                chunks = [
+                    rescaler.rescale_batch(active[i : i + micro_batch_size]).records
+                    for i in range(0, len(active), micro_batch_size)
+                ]
+                roster = build_admission_roster_from_micro_batches(
+                    chunks, rule_version=rule_version, profile_version=profile_version,
+                    scope="micro_batch",
+                )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            summary = roster.to_dict()
+            return {
+                "elapsed_ms": round(elapsed_ms, 3),
+                "peak_memory_kb": round(peak_bytes / 1024.0, 2),
+                "roster_digest": summary["roster_digest"],
+                "admitted_count": summary["admitted_count"],
+                "quarantined_count": summary["quarantined_count"],
+                "nano_preserved_count": summary["nano_preserved_count"],
+                "nano_quarantined_count": summary["nano_quarantined_count"],
+                "active_billets": len(active),
+            }
+
+        full_metrics = _measure("full")
+        micro_metrics = _measure("micro")
+        if not was_tracing:
+            tracemalloc.stop()
+
+        active_count = int(full_metrics["active_billets"])
+        full_ms = float(full_metrics["elapsed_ms"])
+        micro_ms = float(micro_metrics["elapsed_ms"])
+        full_peak = float(full_metrics["peak_memory_kb"]) * 1024.0
+        micro_peak = float(micro_metrics["peak_memory_kb"]) * 1024.0
+        digest_equal = full_metrics["roster_digest"] == micro_metrics["roster_digest"]
+        time_ratio = micro_ms / full_ms if full_ms > 0 else 0.0
+        memory_ratio = micro_peak / full_peak if full_peak > 0 else 0.0
+        return {
+            "billets": billets,
+            "active_billets": active_count,
+            "micro_batch_size": micro_batch_size,
+            "digest_equal": digest_equal,
+            "full": {k: v for k, v in full_metrics.items() if k != "active_billets"},
+            "micro": {k: v for k, v in micro_metrics.items() if k != "active_billets"},
+            "elapsed_ratio_micro_over_full": round(time_ratio, 4),
+            "peak_memory_ratio_micro_over_full": round(memory_ratio, 4),
+            "micro_within_time_budget": micro_ms <= full_ms * 1.25,
+            "memory_not_grown": micro_peak <= full_peak * 1.05,
+        }

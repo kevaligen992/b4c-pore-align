@@ -87,3 +87,29 @@ class ShardLedgerEntry:
     status: str
     billet_count: int
     payload: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class AdmissionRosterSnapshot:
+    """Version-scoped persisted admission roster read back after restart."""
+
+    rule_version: str
+    profile_version: str
+    roster_digest: str
+    scope: str
+    entries: tuple[dict[str, Any], ...]
+    reconciliation: dict[str, Any]
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_version": self.rule_version,
+            "profile_version": self.profile_version,
+            "roster_digest": self.roster_digest,
+            "scope": self.scope,
+            "entries": list(self.entries),
+            "roster": [entry for entry in self.entries if entry.get("action") != "quarantined"
+                       and float(entry.get("effective_weight", 0.0)) > 0.0],
+            "reconciliation": dict(self.reconciliation),
+            "updated_at": self.updated_at,
+        }

@@ -19,7 +19,10 @@ pytest -q
 PYTHONPATH=src python3 -m b4c_pore_align demo
 PYTHONPATH=src python3 -m b4c_pore_align bench --billets 600 --micro-batch 16
 PYTHONPATH=src python3 -m b4c_pore_align fault-replay
+PYTHONPATH=src python3 -m b4c_pore_align roster-check
 ```
+
+`roster-check` 用内置叙事夹具（重裂纹模 `DIE-CRACK` 内的纳米坯体 + 健康模 `DIE-HEALTHY` 的纳米长尾）一次性验证：纳米随重裂纹模隔离 / 健康纳米满权保留、任意微批切分与重复执行名册指纹一致、临时 SQLite 重启回读逐值一致、换版后旧版结论不进入新对账，以及微批 vs 整批的耗时/峰值内存对比。
 
 启动本地诊断 HTTP 服务（监听 8080 端口，使用临时 SQLite WAL 文件）：
 
@@ -33,7 +36,7 @@ PYTHONPATH=src python3 -m b4c_pore_align serve --host 127.0.0.1 --port 8080 --db
 
 - `billet_batch`：压制坯体记录接入、有效保温窗 `[soak_start_sec, soak_end_sec]` 裁剪、空模腔/填充槽位掩码与规范键微批切分。
 - `press_rescale`：版本化特征缩放（压强、感应温场、保压时长、粉体比表面积），隔离缺失哨兵与非有限值，对极端量级（`1e120` / `1e-120`）与零方差通道进行稳健映射。
-- `graphite_shield`：石墨模具裂纹与热偶失效分片的物理边界裁决、降权隔离账本记录，并对掺杂纳米烧结助剂的高致密长尾坯体执行分层保留。
+- `graphite_shield`：石墨模具裂纹与热偶失效分片的物理边界裁决、降权隔离账本记录，并对掺杂纳米烧结助剂的高致密长尾坯体执行分层保留。重裂纹（severe）模具内的纳米助剂随模具损伤整片隔离；仅健康模具的真实纳米长尾保留满权准入。提供与微批切分无关的版本锁定准入名册（`AdmissionRosterReport` + SHA-256 名册指纹），支持微批累积、整批等价、重启回读与换版隔离。
 - `die_combiner`：多石墨模具分片确定性归约，基于规范排序与定点有理数锚点平移二阶矩聚合，保障单条、微批、合批、乱序与多模具分片合并五种形态输出严格一致。
 - `densify_grad`：版本锁定的残余闭孔孔隙度加权岭回归微批梯度累积、工艺换版清空旧态与梯度范数限幅步进。
 - `ceramic_state`：SQLite WAL 持久化检查点，提供工艺规则版本表、批次幂等去重回执、模型检查点乐观锁冲突检测及迟到模次撤回回滚。
@@ -49,6 +52,8 @@ PYTHONPATH=src python3 -m b4c_pore_align serve --host 127.0.0.1 --port 8080 --db
 - `GET /ceramic/state/checkpoints`：查询当前规则版本下的模型检查点历史与乐观锁修订号。
 - `POST /ceramic/shards/retract`：按模具分片编号执行迟到模次撤回并基于剩余有效分片重放检查点。
 - `POST /ceramic/rules/activate`：激活新版本热压烧结规则与特征缩放配置，并触发状态隔离。
+- `POST /ceramic/admission/reconcile`：提交坯体（或显式 `micro_batches`）执行全局模具健康裁决，返回切分不变的准入名册、名册指纹与守恒对账并按规则版本落库。
+- `GET /ceramic/admission/roster?rule_version=...`：回读指定版本（缺省激活版本）的持久化准入名册，换版后默认只读到新版本名册。
 
 详细契约与数据模型请参阅 [docs/SPEC.md](docs/SPEC.md) 与 [docs/DESIGN.md](docs/DESIGN.md)。
 

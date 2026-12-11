@@ -42,12 +42,22 @@
 
 每条被降权或隔离的坯体/模具记录均保留：`billet_id`、`die_id`、`action`（`quarantined` / `downweighted` / `preserved_nano`）、`reason_code`、`original_weight`、`effective_weight`。
 
+### 1.5 版本锁定准入名册 (`AdmissionEntry` / `AdmissionRosterReport`)
+
+准入名册是对完整规范输入总体的确定性裁决，与切分方式无关：
+
+- `AdmissionEntry` 按规范键 `(furnace_id, press_run_id, die_id, cavity_slot, billet_id)` 排序，逐坯体记录 `action`（`admitted` / `preserved_nano` / `downweighted` / `quarantined`）、`reason_code`、`original_weight`、`effective_weight`、`nano_aid` 与绑定的 `rule_version` / `profile_version`。
+- `AdmissionRosterReport.roster_digest` 是对全部裁决行（含固定到 `1e-12` 刻度的权重键）做规范 JSON + SHA-256 的指纹；相同输入无论单批、任意微批切分、乱序、重复执行或重启回读，指纹、名册 id 顺序与每条有效权重必须逐值一致。
+- 裁决优先级：单坯物理包络越界 → 按越界原因隔离；模具 `severe_cracked`（坏片占比 `>= severe_cracked_die_ratio` 且模具内 `>= 2` 条）→ 同模剩余坯体**随模具损伤整片隔离**，其中真实纳米助剂长尾同样以 `severe_cracked_die_shard` 依据隔离（`nano_quarantined_count`）；模具 `cracked_degraded` → 同模剩余坯体（含纳米候选）按 `cracked_die_downweight` 分片降权；健康模内的真实纳米长尾（等级 ∈ `nano_allowed_grades`、`bet >= nano_bet_min_m2_g`、孔隙度落在 `nano_porosity_bounds`）保留满权 `preserved_nano`，且不受普通微米坯体 MAD 软离群惩罚；其余标准软离群降权。
+- 名册持久化于 `admission_roster_entries` / `admission_roster_meta` 表，主键与读取均严格带 `rule_version`；激活新版本后新对账只读取激活版本名册，旧版本结论仅可按显式 `rule_version` 审计查询，绝不进入新对账。
+
 ## 2. 数值不变量与对账规则
 
 1. **掩码不变性**：增删任意数量的 `is_padding=True` 槽位、`cavity_filled=False` 空模腔或保温窗外采样帧，对归约系数与岭回归权重产生 `0.0` 差异。
 2. **五态一致性**：同一组有效坯体在单条流式、微批切分、整批合算、逆序乱序以及按 `die_id` 拆片合并五种路径下，归约均值、方差、Gram 矩阵与步进后权重误差严格满足 `<= 1e-12`。
 3. **大偏移稳健性**：在目标值或特征存在 `1e9 + delta` 常量偏移时，二阶中心矩与精确真值偏差 `<= 1e-12`。
 4. **批前/批后守恒对账**：`active_input_count == aligned_count + quarantined_count`，且 `aligned_effective_weight + suppressed_weight == active_input_weight`（误差 `<= 1e-9`）。
+5. **准入名册切分不变性与版本隔离**：同一逻辑输入按任意微批大小（含 `1`）切分、显式微批序列、乱序或重复执行，`roster_digest`、准入名册 id 序列、每条 `effective_weight` 与隔离依据完全一致；SQLite 重启回读逐值一致；换版后激活版本对账不包含任何旧 `rule_version` 的准入结论。微批名册拓扑的峰值内存与耗时不得劣于整批拓扑（同一次全局裁决、`O(N)` 单次扫描）。
 
 ## 3. HTTP 接口协议
 
@@ -59,6 +69,8 @@
 - `GET /ceramic/state/checkpoints` -> `200 OK`，返回检查点快照与最新修订号。
 - `POST /ceramic/shards/retract` -> `200 OK`，按 `die_id` 撤回迟到问题模具并重放有效分片重建检查点。
 - `POST /ceramic/rules/activate` -> `200 OK`，切换激活规则版本与缩放版本并创建初始版本检查点。
+- `POST /ceramic/admission/reconcile` -> `200 OK`，提交一批或显式 `micro_batches` 坯体，执行全局模具健康裁决并返回切分不变的准入名册、`roster_digest` 与守恒对账，默认按激活 `rule_version` 持久化。
+- `GET /ceramic/admission/roster?rule_version=...` -> `200 OK`，回读指定版本（缺省为当前激活版本）的持久化准入名册；该版本尚无名册时返回 `{"roster": null}`，不会回退到旧版本。
 
 ## 4. 后续契约扩展预留
 

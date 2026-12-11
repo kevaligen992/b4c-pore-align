@@ -1,4 +1,5 @@
 from .contracts import (
+    AdmissionRosterSnapshot,
     BatchReceipt,
     CheckpointSnapshot,
     IdempotencyConflictError,
@@ -10,6 +11,7 @@ from .contracts import (
 from .service import CeramicStateStore, compute_payload_digest
 
 __all__ = [
+    "AdmissionRosterSnapshot",
     "BatchReceipt",
     "CeramicStateStore",
     "CheckpointSnapshot",

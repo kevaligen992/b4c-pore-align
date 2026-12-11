@@ -9,6 +9,7 @@ import sqlite3
 from typing import Any
 
 from .contracts import (
+    AdmissionRosterSnapshot,
     BatchReceipt,
     CeramicStateError,
     CheckpointSnapshot,
@@ -48,6 +49,18 @@ _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS retraction_log (id INTEGER PRIMARY KEY AUTOINCREMENT, die_id TEXT NOT NULL, "
     "rule_version TEXT NOT NULL, reason TEXT NOT NULL, affected_batches INTEGER NOT NULL, "
     "rebuilt_revision INTEGER NOT NULL, retracted_at TEXT NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS admission_roster_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "rule_version TEXT NOT NULL, billet_id TEXT NOT NULL, profile_version TEXT NOT NULL DEFAULT '', "
+    "source_batch_id TEXT NOT NULL DEFAULT '', ordinal INTEGER NOT NULL DEFAULT 0, "
+    "canonical_key_json TEXT NOT NULL DEFAULT '[]', die_id TEXT NOT NULL DEFAULT '', "
+    "additive_grade TEXT NOT NULL DEFAULT 'standard', nano_aid INTEGER NOT NULL DEFAULT 0, "
+    "action TEXT NOT NULL, reason_code TEXT NOT NULL DEFAULT '', original_weight REAL NOT NULL DEFAULT 0.0, "
+    "effective_weight REAL NOT NULL DEFAULT 0.0, entry_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL, "
+    "UNIQUE(rule_version, billet_id));"
+    "CREATE INDEX IF NOT EXISTS idx_admission_roster_rule ON admission_roster_entries(rule_version, id);"
+    "CREATE TABLE IF NOT EXISTS admission_roster_meta (rule_version TEXT PRIMARY KEY, "
+    "profile_version TEXT NOT NULL, roster_digest TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'full', "
+    "reconciliation_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL);"
 )
 
 
@@ -56,6 +69,7 @@ class CeramicStateStore:
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self._db_path = db_path
+        self._closed = False
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         cur = self._conn.cursor()
@@ -67,6 +81,9 @@ class CeramicStateStore:
         self._conn.commit()
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         self._conn.close()
 
     def activate_rule(
@@ -273,3 +290,142 @@ class CeramicStateStore:
         rebuilt = self.get_checkpoint(rule_version)
         assert rebuilt is not None
         return rebuilt
+
+    @staticmethod
+    def _roster_row_values(
+        rule_version: str, profile_version: str, entry: dict[str, Any],
+        ordinal: int, now: str, source_batch_id: str = "",
+    ) -> tuple[Any, ...]:
+        key = entry.get("canonical_key") or []
+        return (
+            rule_version,
+            str(entry.get("billet_id", "")),
+            str(entry.get("profile_version") or profile_version or ""),
+            str(entry.get("batch_id") or source_batch_id or ""),
+            int(ordinal),
+            json.dumps(list(key), sort_keys=True, ensure_ascii=False),
+            str(entry.get("die_id", "")),
+            str(entry.get("additive_grade", "standard")),
+            1 if bool(entry.get("nano_aid", False)) else 0,
+            str(entry.get("action", "")),
+            str(entry.get("reason_code", "")),
+            float(entry.get("original_weight", 0.0)),
+            float(entry.get("effective_weight", 0.0)),
+            json.dumps(entry, sort_keys=True, ensure_ascii=False),
+            now,
+        )
+
+    def replace_admission_roster(
+        self, *, rule_version: str, profile_version: str, roster_digest: str,
+        entries: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+        reconciliation: dict[str, Any] | None = None, scope: str = "full",
+        updated_at: str | None = None,
+    ) -> AdmissionRosterSnapshot:
+        """Atomically replace the canonical admission roster for one rule version.
+
+        Roster rows are strictly keyed by ``rule_version``; activating a new
+        rule version therefore starts with an empty roster and old-version
+        conclusions can never be read into the new version's reconciliation.
+        """
+        now = updated_at or _utc_now()
+        entry_list = list(entries)
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM admission_roster_entries WHERE rule_version = ?", (rule_version,)
+            )
+            self._conn.execute(
+                "DELETE FROM admission_roster_meta WHERE rule_version = ?", (rule_version,)
+            )
+            for ordinal, entry in enumerate(entry_list):
+                self._conn.execute(
+                    "INSERT INTO admission_roster_entries (rule_version, billet_id, profile_version, "
+                    "source_batch_id, ordinal, canonical_key_json, die_id, additive_grade, nano_aid, "
+                    "action, reason_code, original_weight, effective_weight, entry_json, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    self._roster_row_values(rule_version, profile_version, entry, ordinal, now),
+                )
+            self._conn.execute(
+                "INSERT INTO admission_roster_meta (rule_version, profile_version, roster_digest, "
+                "scope, reconciliation_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (rule_version, profile_version, roster_digest, scope,
+                 json.dumps(reconciliation or {}, sort_keys=True, ensure_ascii=False), now),
+            )
+        snapshot = self.load_admission_roster(rule_version)
+        assert snapshot is not None
+        return snapshot
+
+    def upsert_admission_entries(
+        self, *, rule_version: str, profile_version: str, batch_id: str,
+        entries: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    ) -> int:
+        """Merge per-batch shield verdicts into the version-scoped roster table."""
+        now = _utc_now()
+        count = 0
+        with self._conn:
+            for ordinal, entry in enumerate(entries):
+                values = self._roster_row_values(
+                    rule_version, profile_version, entry, ordinal, now, source_batch_id=batch_id,
+                )
+                cur = self._conn.execute(
+                    "INSERT INTO admission_roster_entries (rule_version, billet_id, profile_version, "
+                    "source_batch_id, ordinal, canonical_key_json, die_id, additive_grade, nano_aid, "
+                    "action, reason_code, original_weight, effective_weight, entry_json, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(rule_version, billet_id) DO UPDATE SET profile_version=excluded.profile_version, "
+                    "source_batch_id=excluded.source_batch_id, ordinal=excluded.ordinal, "
+                    "canonical_key_json=excluded.canonical_key_json, die_id=excluded.die_id, "
+                    "additive_grade=excluded.additive_grade, nano_aid=excluded.nano_aid, "
+                    "action=excluded.action, reason_code=excluded.reason_code, "
+                    "original_weight=excluded.original_weight, effective_weight=excluded.effective_weight, "
+                    "entry_json=excluded.entry_json, updated_at=excluded.updated_at",
+                    values,
+                )
+                count += 1
+        return count
+
+    def load_admission_roster(self, rule_version: str) -> AdmissionRosterSnapshot | None:
+        """Read back the persisted roster for exactly one rule version."""
+        meta_row = self._conn.execute(
+            "SELECT * FROM admission_roster_meta WHERE rule_version = ?", (rule_version,)
+        ).fetchone()
+        rows = self._conn.execute(
+            "SELECT entry_json, updated_at FROM admission_roster_entries "
+            "WHERE rule_version = ? ORDER BY id ASC",
+            (rule_version,),
+        ).fetchall()
+        if meta_row is None and not rows:
+            return None
+        entries = tuple(json.loads(row["entry_json"]) for row in rows)
+        if meta_row is not None:
+            return AdmissionRosterSnapshot(
+                rule_version=meta_row["rule_version"],
+                profile_version=meta_row["profile_version"],
+                roster_digest=meta_row["roster_digest"],
+                scope=meta_row["scope"],
+                entries=entries,
+                reconciliation=json.loads(meta_row["reconciliation_json"] or "{}"),
+                updated_at=meta_row["updated_at"],
+            )
+        digest = compute_payload_digest(
+            [[entry.get("canonical_key"), entry.get("action"), entry.get("reason_code"),
+              entry.get("original_weight"), entry.get("effective_weight")] for entry in entries]
+        )
+        profile_version = next(
+            (str(entry.get("profile_version", "")) for entry in entries if entry.get("profile_version")),
+            "",
+        )
+        updated_at = rows[-1]["updated_at"] if rows else _utc_now()
+        return AdmissionRosterSnapshot(
+            rule_version=rule_version, profile_version=profile_version, roster_digest=digest,
+            scope="incremental", entries=entries, reconciliation={}, updated_at=updated_at,
+        )
+
+    def clear_admission_roster(self, rule_version: str) -> None:
+        """Remove a version's roster artifacts (used by tests and explicit resets)."""
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM admission_roster_entries WHERE rule_version = ?", (rule_version,)
+            )
+            self._conn.execute(
+                "DELETE FROM admission_roster_meta WHERE rule_version = ?", (rule_version,)
+            )

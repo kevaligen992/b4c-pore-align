@@ -12,8 +12,13 @@ from .ceramic_state.service import CeramicStateStore, compute_payload_digest
 from .densify_grad.contracts import RidgeModelState, RidgeRuleSpec
 from .densify_grad.service import DensifyGradientEngine
 from .die_combiner.service import DieShardCombiner
-from .graphite_shield.service import GraphiteDieShield, load_default_envelope
-from .press_rescale.contracts import ChannelSpec, RescaleProfile
+from .graphite_shield.service import (
+    GraphiteDieShield,
+    admission_roster_from_screen,
+    build_admission_roster,
+    load_default_envelope,
+)
+from .press_rescale.contracts import ChannelSpec, RescaleProfile, ScaledBilletFeature
 from .press_rescale.service import PressFeatureRescaler, load_default_profile
 from .void_check.service import VoidCheckAuditor, generate_synthetic_billets
 
@@ -96,6 +101,128 @@ class CeramicPorosityPipeline:
         return {"rule_version": target, "latest": latest.to_dict() if latest else None,
                 "history": self._store.list_checkpoint_history(target or None)}
 
+    def _resolve_active_rule(self, rule_version: str | None) -> SinterRuleRecord:
+        active_rule = self._store.get_active_rule()
+        if active_rule is None:
+            raise RuleVersionConflictError("No active sintering rule configured")
+        target = rule_version or active_rule.rule_version
+        if target != active_rule.rule_version:
+            raise RuleVersionConflictError(
+                f"Admission reconciliation targets rule '{target}', "
+                f"active rule is '{active_rule.rule_version}'"
+            )
+        return active_rule
+
+    def build_admission_roster(
+        self,
+        billets: Sequence[BilletObservation | dict[str, Any]],
+        *,
+        micro_batch_size: int = 8,
+        rule_version: str | None = None,
+        profile_version: str | None = None,
+        persist: bool = True,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Build the deterministic version-scoped admission roster for one input.
+
+        Normalization and rescaling honor the requested micro-batch cuts, but the
+        graphite shield adjudicates die health over the union of every billet, so
+        the roster ids/actions/reasons/effective weights are identical for any
+        micro-batch size, the full-batch topology, repeated execution, and a
+        restart readback of the persisted roster.
+        """
+        if micro_batch_size <= 0:
+            raise ValueError("micro_batch_size must be positive")
+        active_rule = self._resolve_active_rule(rule_version)
+        target_rule = active_rule.rule_version
+        target_profile = profile_version or active_rule.profile_version
+
+        typed_obs = [
+            x if isinstance(x, BilletObservation) else parse_observation_dict(x)
+            for x in billets
+        ]
+        batch_rep = self._normalizer.normalize(typed_obs, expected_rule_version=target_rule)
+        rescaler = PressFeatureRescaler(self._profile_for(target_profile))
+
+        scaled_records: list[ScaledBilletFeature] = []
+        active_records = batch_rep.active_records
+        for start in range(0, len(active_records), micro_batch_size):
+            chunk = active_records[start : start + micro_batch_size]
+            scaled_records.extend(rescaler.rescale_batch(chunk).records)
+
+        roster = build_admission_roster(
+            scaled_records,
+            shield=self._shield,
+            rule_version=target_rule,
+            profile_version=target_profile,
+            scope=scope or f"micro_batch:{micro_batch_size}",
+        )
+        result = roster.to_dict()
+        result["micro_batch_size"] = micro_batch_size
+        result["ingestion"] = {
+            "raw_count": batch_rep.raw_count,
+            "active_count": batch_rep.active_count,
+            "padding_dropped": batch_rep.padding_dropped,
+            "empty_cavity_dropped": batch_rep.empty_cavity_dropped,
+            "outside_soak_dropped": batch_rep.outside_soak_dropped,
+            "duplicate_key_dropped": batch_rep.duplicate_key_dropped,
+        }
+        if persist:
+            snapshot = self._store.replace_admission_roster(
+                rule_version=target_rule,
+                profile_version=target_profile,
+                roster_digest=roster.roster_digest,
+                entries=[entry.to_dict() for entry in roster.entries],
+                reconciliation=result["reconciliation"],
+                scope=roster.scope,
+            )
+            result["persisted"] = True
+            result["updated_at"] = snapshot.updated_at
+        else:
+            result["persisted"] = False
+        return result
+
+    def build_admission_roster_from_chunks(
+        self,
+        micro_batches: Sequence[Sequence[BilletObservation | dict[str, Any]]],
+        *,
+        rule_version: str | None = None,
+        profile_version: str | None = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Build the canonical roster from an explicit sequence of reported micro-batches."""
+        flat: list[BilletObservation | dict[str, Any]] = []
+        sizes: list[int] = []
+        for chunk in micro_batches:
+            chunk_list = list(chunk)
+            sizes.append(len(chunk_list))
+            flat.extend(chunk_list)
+        chunk_size = max(sizes) if sizes else 8
+        result = self.build_admission_roster(
+            flat,
+            micro_batch_size=max(1, chunk_size),
+            rule_version=rule_version,
+            profile_version=profile_version,
+            persist=persist,
+            scope="explicit_micro_batches",
+        )
+        result["reported_micro_batch_sizes"] = sizes
+        return result
+
+    def load_admission_roster(self, rule_version: str | None = None) -> dict[str, Any] | None:
+        """Read the persisted roster for the active (or explicitly named) rule version.
+
+        With no argument this always reads the currently active version, so a
+        rule switch can never surface the previous version's conclusions in the
+        new reconciliation.
+        """
+        active_rule = self._store.get_active_rule()
+        target = rule_version or (active_rule.rule_version if active_rule else "")
+        if not target:
+            return None
+        snapshot = self._store.load_admission_roster(target)
+        return snapshot.to_dict() if snapshot is not None else None
+
     def _build_engine(self, rule: SinterRuleRecord, ckpt: CheckpointSnapshot | None = None) -> DensifyGradientEngine:
         spec = RidgeRuleSpec(rule.rule_version, rule.profile_version, rule.ridge_lambda, rule.learning_rate, rule.max_grad_norm)
         if ckpt is None:
@@ -140,6 +267,11 @@ class CeramicPorosityPipeline:
         batch_rep = self._normalizer.normalize(typed_obs, expected_rule_version=target_rule)
         scaled = PressFeatureRescaler(self._profile_for(active_rule.profile_version)).rescale_batch(batch_rep.active_records)
         shield_rep = self._shield.screen_batch(scaled.records)
+        roster_view = admission_roster_from_screen(
+            self._shield, scaled.records, shield_rep,
+            rule_version=active_rule.rule_version, profile_version=active_rule.profile_version,
+            scope=f"align:{batch_id}",
+        )
         engine = self._build_engine(active_rule, ckpt)
         pre_state = engine.state
 
@@ -176,7 +308,10 @@ class CeramicPorosityPipeline:
                 "accepted_count": shield_rep.accepted_count, "quarantined_count": shield_rep.quarantined_count,
                 "downweighted_count": shield_rep.downweighted_count,
                 "nano_preserved_count": shield_rep.nano_preserved_count,
+                "nano_quarantined_count": shield_rep.nano_quarantined_count,
+                "nano_downweighted_count": shield_rep.nano_downweighted_count,
                 "degraded_dies": list(shield_rep.degraded_dies),
+                "roster_digest": roster_view.roster_digest,
             },
             "reduction": reduction.to_dict(),
             "gradient_step": {
@@ -196,6 +331,10 @@ class CeramicPorosityPipeline:
             quarantined_billets=ckpt.quarantined_billets + shield_rep.quarantined_count,
             shard_payloads=shard_payloads, result_payload=response_body,
             metadata={"last_batch_id": batch_id, "degraded_dies": list(shield_rep.degraded_dies)},
+        )
+        self._store.upsert_admission_entries(
+            rule_version=active_rule.rule_version, profile_version=active_rule.profile_version,
+            batch_id=batch_id, entries=[entry.to_dict() for entry in roster_view.entries],
         )
         response_body["checkpoint_revision"] = updated.revision
         return response_body

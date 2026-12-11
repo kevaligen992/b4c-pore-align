@@ -25,6 +25,8 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/ceramic/state/checkpoints", "summary": "Inspect model checkpoints and revisions"},
     {"method": "POST", "path": "/ceramic/shards/retract", "summary": "Retract defective graphite die shard and rebuild"},
     {"method": "POST", "path": "/ceramic/rules/activate", "summary": "Activate sintering rule and rescaling profile"},
+    {"method": "POST", "path": "/ceramic/admission/reconcile", "summary": "Build version-scoped partition-invariant admission roster"},
+    {"method": "GET", "path": "/ceramic/admission/roster", "summary": "Read back the persisted admission roster for a rule version"},
 )
 
 
@@ -78,6 +80,12 @@ class CeramicRequestHandler(BaseHTTPRequestHandler):
             rule_ver = qs.get("rule_version", [None])[0]
             self._send_json(HTTPStatus.OK, self.server.pipeline.list_checkpoints(rule_ver))
             return
+        if path == "/ceramic/admission/roster":
+            qs = parse_qs(parsed.query)
+            rule_ver = qs.get("rule_version", [None])[0]
+            roster = self.server.pipeline.load_admission_roster(rule_ver)
+            self._send_json(HTTPStatus.OK, roster if roster is not None else {"roster": None})
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
 
     def do_POST(self) -> None:
@@ -121,6 +129,25 @@ class CeramicRequestHandler(BaseHTTPRequestHandler):
                     max_grad_norm=float(body.get("max_grad_norm", 2.5)),
                     channel_overrides=body.get("channel_overrides"),
                 )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/ceramic/admission/reconcile":
+                if "micro_batches" in body and isinstance(body["micro_batches"], list):
+                    result = self.server.pipeline.build_admission_roster_from_chunks(
+                        micro_batches=body["micro_batches"],
+                        rule_version=body.get("rule_version"),
+                        profile_version=body.get("profile_version"),
+                        persist=bool(body.get("persist", True)),
+                    )
+                else:
+                    result = self.server.pipeline.build_admission_roster(
+                        billets=body.get("billets", []),
+                        micro_batch_size=int(body.get("micro_batch_size", 8)),
+                        rule_version=body.get("rule_version"),
+                        profile_version=body.get("profile_version"),
+                        persist=bool(body.get("persist", True)),
+                    )
                 self._send_json(HTTPStatus.OK, result)
                 return
 
