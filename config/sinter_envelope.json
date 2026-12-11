@@ -1,0 +1,26 @@
+{
+  "rule_version": "b4c-hp-2026.1",
+  "material_grade": "B4C-Ballistic-Armor-Grade",
+  "soak_window_sec": {
+    "min_sec": 1200.0,
+    "max_sec": 4800.0
+  },
+  "physical_bounds": {
+    "pressure_mpa": [10.0, 85.0],
+    "temperature_c": [1550.0, 2450.0],
+    "dwell_min": [10.0, 240.0],
+    "bet_m2_g": [0.5, 45.0],
+    "closed_porosity_pct": [0.0, 32.0]
+  },
+  "nano_aid_envelope": {
+    "allowed_grades": ["nano_carbon", "nano_tib2", "nano_sic"],
+    "bet_min_m2_g": 14.0,
+    "porosity_pct_range": [0.02, 1.2],
+    "min_preserve_weight": 1.0
+  },
+  "ridge_defaults": {
+    "ridge_lambda": 0.08,
+    "learning_rate": 0.15,
+    "max_grad_norm": 2.5
+  }
+}

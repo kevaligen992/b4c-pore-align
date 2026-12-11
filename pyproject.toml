@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "b4c-pore-align"
+version = "0.1.0"
+description = "Boron carbide hot-pressed ballistic ceramic billet porosity micro-batch shard aggregation and numerical alignment"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

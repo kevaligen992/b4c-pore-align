@@ -1,0 +1,17 @@
+{
+  "profile_version": "press-scale-v1",
+  "sentinel_values": [-999.0, -9999.0, -1e9, 999999.0],
+  "extreme_scale_threshold": 1e30,
+  "tiny_scale_threshold": 1e-30,
+  "channels": {
+    "pressure_mpa": {"center": 36.0, "scale": 8.0, "unit": "MPa"},
+    "temperature_c": {"center": 2150.0, "scale": 90.0, "unit": "C"},
+    "dwell_min": {"center": 60.0, "scale": 20.0, "unit": "min"},
+    "bet_m2_g": {"center": 9.5, "scale": 4.5, "unit": "m2/g"}
+  },
+  "die_topology": {
+    "default_cavities_per_die": 12,
+    "max_cracked_die_ratio": 0.25,
+    "shard_quarantine_residual_pct": 6.5
+  }
+}
